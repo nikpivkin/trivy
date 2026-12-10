@@ -1,0 +1,60 @@
+name: macOS Build Diagnostics
+
+on:
+  push:
+    branches: [ci/macos-build-diagnostics]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: macOS build (${{ matrix.mode }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [baseline, timed]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: $/.github/actions/setup-go
+
+      - name: Run GoReleaser
+        if: matrix.mode == 'baseline'
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.16.0
+          args: build --snapshot --clean --timeout 90m --id build-macos --id build-bsd
+
+      - name: Download Go modules
+        if: matrix.mode == 'timed'
+        timeout-minutes: 90
+        run: time go mod download -x
+
+      - name: Time each Go build
+        if: matrix.mode == 'timed'
+        timeout-minutes: 90
+        shell: bash
+        run: |
+          targets=(darwin/arm64 darwin/amd64 freebsd/amd64)
+          pids=()
+          for target in "${targets[@]}"; do
+            (
+              export GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0
+              echo "Starting go build"
+              time go build -v -ldflags="-s -w -extldflags '-static'" \
+                -o "$RUNNER_TEMP/trivy-$GOOS-$GOARCH" ./cmd/trivy
+            ) 2>&1 | awk -v target="$target" '{ print "[" target "] " $0; fflush() }' &
+            pids+=("$!")
+          done
+
+          result=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || result=1
+          done
+          exit "$result"
