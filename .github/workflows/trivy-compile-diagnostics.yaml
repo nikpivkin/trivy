@@ -1,0 +1,147 @@
+name: Trivy Compile Diagnostics
+
+on:
+  push:
+    branches: [ci/trivy-compile-diagnostics]
+    paths: [.github/workflows/trivy-compile-diagnostics.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Profile Trivy (${{ matrix.target }})
+    runs-on: macos-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [darwin/arm64, darwin/amd64, freebsd/amd64]
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - name: Free up disk space
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          df -h
+
+      - name: Checkout the timed build revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: cef394927e8718aaf3635bcc586b06fd1e19b5fc
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Download Go modules
+        timeout-minutes: 5
+        run: time go mod download -x
+
+      - name: Profile the target
+        timeout-minutes: 90
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export SLOW_TOOL_SECONDS=30
+            sample_interval=30
+          else
+            export SLOW_TOOL_SECONDS=5
+            sample_interval=10
+          fi
+          export GOCACHE="$RUNNER_TEMP/trivy-go-cache"
+
+          # Variables expand when the compiler wrapper runs.
+          # shellcheck disable=SC2016
+          tool_script='
+          tool="${1##*/}"
+          case "$tool" in
+            compile | link) ;;
+            *) exec "$@" ;;
+          esac
+
+          started=$SECONDS
+          status=0
+          "$@" || status=$?
+          elapsed=$((SECONDS - started))
+          if (( elapsed >= SLOW_TOOL_SECONDS )); then
+            printf "%s %s %s wall=%ss exit=%s\n" \
+              "$(date -u +%FT%TZ)" "$tool" "${TOOLEXEC_IMPORTPATH:-unknown}" "$elapsed" "$status" >&2
+          fi
+          exit "$status"
+          '
+          wrapper="/bin/bash -c '$tool_script' trivy-tool"
+
+          snapshot() {
+            date -u +%FT%TZ
+            printf 'PID ELAPSED CPU_TIME CPU_PCT RSS_KIB STATE TARGET TOOL PACKAGE\n'
+            ps -axww -o pid=,etime=,time=,pcpu=,rss=,state=,command= |
+              awk '$7 ~ /\/(compile|link)$/ {
+                target = ""
+                pkg = ""
+                for (i = 8; i < NF; i++) {
+                  if ($i == "-p") pkg = $(i + 1)
+                  if ($i == "-o" && split($(i + 1), parts, "/trivy-go-tmp/") == 2) {
+                    split(parts[2], dirs, "/")
+                    target = dirs[1]
+                  }
+                }
+                if (target != "") print $1, $2, $3, $4, $5, $6, target, $7, pkg
+              }'
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              vm_stat | awk '/Pageouts|Swapins|Swapouts|Pages.*compressor/'
+              sysctl vm.swapusage
+            else
+              awk '/^(MemAvailable|SwapTotal|SwapFree):/' /proc/meminfo
+              awk '/^pswp(in|out) /' /proc/vmstat
+            fi
+            df -h "$RUNNER_TEMP"
+          }
+
+          build_target() {
+            local target=$1
+            local target_dir="${target/\//-}"
+            local work_dir="$RUNNER_TEMP/trivy-go-tmp/$target_dir"
+            mkdir -p "$work_dir"
+            {
+              time GOOS="${target%/*}" GOARCH="${target#*/}" GOTMPDIR="$work_dir" \
+                go build -mod=readonly -v -toolexec="$wrapper" -ldflags="-s -w -extldflags '-static'" \
+                -o "$RUNNER_TEMP/trivy-$target_dir" ./cmd/trivy
+            } 2>&1 | awk -v target="$target" '{ print "[" target "] " $0; fflush() }'
+          }
+
+          (
+            while :; do
+              snapshot
+              sleep "$sample_interval" >/dev/null
+            done
+          ) &
+          sampler_pid=$!
+          stop_sampler() {
+            kill "$sampler_pid" 2>/dev/null || true
+            wait "$sampler_pid" 2>/dev/null || true
+          }
+          trap stop_sampler EXIT
+
+          build_target "$BUILD_TARGET" &
+          build_pid=$!
+
+          status=0
+          wait "$build_pid" || status=$?
+          stop_sampler
+          trap - EXIT
+          snapshot
+          exit "$status"
