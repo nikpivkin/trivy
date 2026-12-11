@@ -1,0 +1,145 @@
+name: SQLite Build Diagnostics
+
+on:
+  push:
+    branches: [ci/sqlite-build-diagnostics]
+    paths: [.github/workflows/sqlite-build-diagnostics.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Profile SQLite compilation
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout the timed build revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: cef394927e8718aaf3635bcc586b06fd1e19b5fc
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Load SQLite dependencies
+        shell: bash
+        run: |
+          go list -m modernc.org/sqlite modernc.org/libc
+          for target in darwin/arm64 darwin/amd64 freebsd/amd64; do
+            GOOS="${target%/*}" GOARCH="${target#*/}" go list -deps modernc.org/sqlite/lib >/dev/null
+          done
+
+      - name: Compare single-target and parallel compilation
+        shell: bash
+        env:
+          GOPROXY: 'off'
+        run: |
+          set -euo pipefail
+
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sample_interval=30
+          else
+            sample_interval=1
+          fi
+
+          tool_script=$(cat <<'EOF'
+          if [[ "${TOOLEXEC_IMPORTPATH:-}" != modernc.org/sqlite/lib || "${1##*/}" != compile ]]; then
+            exec "$@"
+          fi
+
+          printf "%s compile start\n" "$(date -u +%FT%TZ)"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            /usr/bin/time -lp "$@" &
+          else
+            /usr/bin/time -v "$@" &
+          fi
+          timer_pid=$!
+          pid_file="$SQLITE_METRICS/$GOOS-$GOARCH.pid"
+          printf "%s\n" "$timer_pid" > "$pid_file"
+          status=0
+          wait "$timer_pid" || status=$?
+          rm -f -- "$pid_file"
+          printf "%s compile end (exit %s)\n" "$(date -u +%FT%TZ)" "$status"
+          exit "$status"
+          EOF
+          )
+          wrapper="/bin/bash -c '$tool_script' sqlite-tool"
+
+          snapshot() {
+            local pid_file timer_pid compiler_pid
+            date -u +%FT%TZ
+            for pid_file in "$SQLITE_METRICS"/*.pid; do
+              [[ -f "$pid_file" ]] || continue
+              read -r timer_pid < "$pid_file" || continue
+              while read -r compiler_pid; do
+                printf 'Compiler %s\n' "${pid_file##*/}"
+                ps -p "$compiler_pid" -o pid,ppid,etime,time,pcpu,rss,state,comm || true
+              done < <(pgrep -P "$timer_pid" -x compile || true)
+            done
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              vm_stat | awk '/Pageouts|Swapins|Swapouts|Pages.*compressor/'
+              sysctl vm.swapusage
+            else
+              awk '/^(MemAvailable|SwapTotal|SwapFree):/' /proc/meminfo
+              awk '/^pswp(in|out) /' /proc/vmstat
+            fi
+            df -h "$RUNNER_TEMP"
+          }
+
+          build_target() {
+            local target=$1
+            GOOS="${target%/*}" GOARCH="${target#*/}" \
+              go build -mod=readonly -v -toolexec="$wrapper" modernc.org/sqlite/lib 2>&1 |
+              awk -v target="$target" '{ print "[" target "] " $0; fflush() }'
+          }
+
+          sampler_pid=
+          stop_sampler() {
+            if [[ -n "$sampler_pid" ]]; then
+              kill "$sampler_pid" 2>/dev/null || true
+              wait "$sampler_pid" 2>/dev/null || true
+              sampler_pid=
+            fi
+          }
+          trap stop_sampler EXIT
+
+          run_phase() {
+            local phase=$1
+            shift
+            local target pid status=0
+            local build_pids=()
+            export GOCACHE="$RUNNER_TEMP/sqlite-cache-$phase"
+            export SQLITE_METRICS="$RUNNER_TEMP/sqlite-metrics-$phase"
+            mkdir -p "$SQLITE_METRICS"
+            printf '\n%s phase\n' "$phase"
+            (
+              while :; do
+                snapshot
+                sleep "$sample_interval" >/dev/null
+              done
+            ) &
+            sampler_pid=$!
+
+            for target in "$@"; do
+              build_target "$target" &
+              build_pids+=("$!")
+            done
+            for pid in "${build_pids[@]}"; do
+              wait "$pid" || status=1
+            done
+
+            stop_sampler
+            snapshot
+            return "$status"
+          }
+
+          run_phase single darwin/arm64
+          run_phase parallel darwin/arm64 darwin/amd64 freebsd/amd64
